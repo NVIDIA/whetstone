@@ -26,8 +26,10 @@ _CORPUS_FILE_RE = re.compile(r"-?\d+_[0-9a-f]{5}\.json\Z")
 class CorpusState(BaseState):
     def __init__(self, instance: "Corpus", persisted_data: JSONType | None = None):
         super().__init__(instance, persisted_data)
-        self.samples: List[Sample] = []
-        self.input_map: Dict[str, Sample] = {}
+        # Samples live in separate files. Corpus.__post_init__ has already
+        # loaded them by the time the registry restores the job checkpoint.
+        self.samples: List[Sample] = list(instance.state.samples) if persisted_data is not None else []
+        self.input_map: Dict[str, Sample] = {sample.input: sample for sample in self.samples}
     
 
 @ModuleRegistry.register

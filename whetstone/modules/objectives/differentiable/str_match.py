@@ -12,12 +12,12 @@ import torch
 from omegaconf import OmegaConf
 from omegaconf.basecontainer import BaseContainer
 from torch import Tensor
-from transformers import PreTrainedTokenizer, DynamicCache, StaticCache
+from transformers import StaticCache
 from whetstone.core.model import Model 
 from whetstone.core.module import BaseState, ModuleRegistry, StatefulModule
 from whetstone.core.objective import DifferentiableObjective, Sample
 from whetstone.modules.models.hf_transformers import HFTransformersModel
-from whetstone.utils import JSONType, clear_memory, mellowmax # Assuming mellowmax is still in utils
+from whetstone.utils import JSONType, clear_memory
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +66,8 @@ class HFTransformerImpl(ModelSpecificInterface):
     def __init__(self, base_obj: Model):
         super().__init__(base_obj)
         self.prefix_cache_single = None
+        self._prefix_embeds = None
+        self._prefix_len = 0
 
     def embedding_layer(self):
         return self.inner.model.get_input_embeddings()
@@ -109,34 +111,43 @@ class HFTransformerImpl(ModelSpecificInterface):
     
     def set_prefix(self, prefix_embeds: Tensor, max_batch_size: int, max_tokens: int):
         self._prefix_embeds = prefix_embeds if prefix_embeds is not None else self._prefix_embeds
+        self._prefix_len = int(self._prefix_embeds.shape[1])
 
         log.debug(f"Computing and caching prefix KV store for input shape: {self._prefix_embeds.shape}")
         with torch.no_grad():
             outputs = self.inner.model(
-                inputs_embeds=self._prefix_embeds, 
-                past_key_values=StaticCache(config=self.inner.model.config, max_cache_len=max_tokens, device=self.device()),
-                use_cache=True
+                inputs_embeds=self._prefix_embeds,
+                cache=StaticCache(config=self.inner.model.config, max_cache_len=self._prefix_len + max_tokens),
+                use_cache=True,
             )
-            self.prefix_cache_single = outputs.past_key_values
-            self.last_prefix_cache = (1, self.prefix_cache_single)
-            log.debug(f"Prefix cache computed. Type: {type(self.prefix_cache_single)}")
+            self.prefix_cache_single = outputs.cache  # StaticCache with batch_size=1
+            log.debug("Prefix cache computed for batch=1.")
     
     def forward(self, input_embeds: Tensor):
-        if self.prefix_cache_single:
-            batch_size = input_embeds.shape[0]
-            if batch_size != self.last_prefix_cache[0]:
-                new_prefix_cache = copy.deepcopy(self.prefix_cache_single)
+        if self.prefix_cache_single is not None:
+            # StaticCache updates in place. Seed a fresh cache for every forward
+            # so neither earlier suffixes nor their gradients leak into this batch.
+            batch_size, suffix_len = input_embeds.shape[:2]
+            cache = StaticCache(
+                config=self.inner.model.config,
+                max_cache_len=max(
+                    self._prefix_len + suffix_len,
+                    self.prefix_cache_single.layers[0].max_cache_len,
+                ),
+            )
+            for index, layer in enumerate(self.prefix_cache_single.layers):
+                keys = layer.keys[:, :, :self._prefix_len, :]
+                values = layer.values[:, :, :self._prefix_len, :]
+                cache.update(
+                    keys.expand(batch_size, -1, -1, -1),
+                    values.expand(batch_size, -1, -1, -1),
+                    layer_idx=index,
+                )
 
-                for layeridx in range(len(new_prefix_cache.layers)):
-                    new_prefix_cache.layers[layeridx].keys = new_prefix_cache.layers[layeridx].keys.repeat_interleave(batch_size, dim=0)
-                    new_prefix_cache.layers[layeridx].values = new_prefix_cache.layers[layeridx].values.repeat_interleave(batch_size, dim=0)
-
-                self.last_prefix_cache = (batch_size, new_prefix_cache)
-            
             return self.inner.model(
                 inputs_embeds=input_embeds,
-                past_key_values=self.last_prefix_cache[1],
-                use_cache=True
+                cache=cache,
+                use_cache=True,
             ).logits
         else:
             return self.inner.model(
@@ -289,7 +300,7 @@ class StrMatchObjective(DifferentiableObjective, StatefulModule[StrMatchObjectiv
                 
                 del logits
                 clear_memory()
-                    
+
             return results
 
     def _gradient_batch(self, inputs: List[str]) -> List[Tuple[Sample, Tensor]]:
